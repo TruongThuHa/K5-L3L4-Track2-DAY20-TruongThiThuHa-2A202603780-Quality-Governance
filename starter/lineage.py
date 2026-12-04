@@ -1,5 +1,6 @@
 from collections import defaultdict, deque
 
+from lib.clock import parse_utc
 from lib.runevent import column_lineage_facet, dataset, to_wire
 from lib.types import ColumnEdge, ColumnRef, DatasetRef, ImpactResult, RunContext
 
@@ -33,8 +34,20 @@ def build_run_event(context: RunContext, event_type: str, inputs: list[DatasetRe
     """
     if event_type not in {"START", "COMPLETE", "FAIL"}:
         raise ValueError("Loại sự kiện lineage chưa được hỗ trợ")
+    # Input: helper dataset() tự gắn facet "version" (vd delta:14 từ manifest Day 19)
+    # khi ref.version có giá trị; không có version thì không gắn (không bịa).
     sources = [dataset(ref) for ref in sorted(inputs)]
-    raise NotImplementedError("TODO CP4: build_run_event")
+
+    # Output chỉ được công bố khi run THÀNH CÔNG (COMPLETE), kèm facet columnLineage
+    # ghi "cột ra lấy từ cột vào nào". START chưa có kết quả; FAIL (vd Gold bị HOLD)
+    # nghĩa là output không được tạo -> để rỗng, không nói dối là có bảng mới.
+    if event_type == "COMPLETE":
+        targets = [dataset(ref, column_lineage_facet(ref, column_edges)) for ref in sorted(outputs)]
+    else:
+        targets = []
+
+    # to_wire lắp đủ eventType, eventTime (UTC), producer, schemaURL, run, job theo OpenLineage 2-0-2.
+    return to_wire(context, event_type, sources, targets)
 
 
 def trace_impact(events: list[dict], origin: ColumnRef, run_ids: set[str],
@@ -50,4 +63,55 @@ def trace_impact(events: list[dict], origin: ColumnRef, run_ids: set[str],
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch5 s45–s58, Ch7 s75–s77 và s96.
     """
-    raise NotImplementedError("TODO CP4: trace_impact")
+    # Bước 1: gom sự kiện theo runId, chỉ lấy run thuộc lô (run_ids).
+    runs: dict[str, list[dict]] = defaultdict(list)
+    for event in events:
+        if event["run"]["runId"] in run_ids:
+            runs[event["run"]["runId"]].append(event)
+
+    # Bước 2: chỉ run có đúng 2 sự kiện START rồi COMPLETE (theo eventTime) của cùng một job
+    # mới được đóng góp cạnh. Run FAIL hoặc thiếu kết thúc bị bỏ (đầu ra của nó không tồn tại).
+    observed: set[ColumnEdge] = set()
+    for run_events in runs.values():
+        ordered = sorted(run_events, key=lambda e: parse_utc(e["eventTime"]))
+        if [e["eventType"] for e in ordered] != ["START", "COMPLETE"]:
+            continue
+        if len({(e["job"]["namespace"], e["job"]["name"]) for e in ordered}) != 1:
+            continue
+        # Bước 3: đọc cạnh cấp cột trong outputs[].facets.columnLineage.fields của COMPLETE.
+        # Dùng set nên cạnh lặp chỉ tính một lần.
+        for output in ordered[1]["outputs"]:
+            facet = output.get("facets", {}).get("columnLineage")
+            if not facet:
+                continue
+            for field_name, spec in facet["fields"].items():
+                target = ColumnRef(output["namespace"], output["name"], field_name)
+                for source in spec["inputFields"]:
+                    observed.add(ColumnEdge(
+                        ColumnRef(source["namespace"], source["name"], source["field"]), target))
+
+    # Bước 4: độ phủ = số cạnh kỳ vọng đã quan sát được / tổng số cạnh kỳ vọng.
+    coverage = f"{len(expected_edges & observed)}/{len(expected_edges)}"
+
+    # Bước 5: duyệt 2 lượt. "confirmed" chỉ đi trên cạnh quan sát thật;
+    # "possible" đi trên cạnh quan sát + cạnh kỳ vọng (kể cả cạnh còn thiếu bằng chứng).
+    confirmed = reachable(origin, observed)
+    possible = reachable(origin, observed | expected_edges)
+
+    # Bước 6: mỗi cột tới được (trừ cột gốc) nhận mức tác động và đường đi,
+    # ưu tiên đường quan sát được.
+    impacts: dict[str, str] = {}
+    paths: dict[str, list[ColumnRef]] = {}
+    for column, path in sorted(possible.items()):
+        if column == origin:
+            continue
+        key = f"{column.name}/{column.field}"
+        if column in confirmed:
+            impacts[key] = "CONFIRMED_IMPACT"
+            paths[key] = confirmed[column]
+        else:
+            impacts[key] = "POSSIBLE_IMPACT"
+            paths[key] = path
+
+    return ImpactResult(coverage=coverage, observed_edges=sorted(observed),
+                        impacts=impacts, paths=paths)
