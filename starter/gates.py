@@ -26,8 +26,34 @@ def validate_envelope(raw: object) -> str | None:
     source = raw.get("source")
     if not isinstance(source, dict):
         return "MISSING_SOURCE"
+    # Các kiểm tra trên đã cấp sẵn: không phải object/op sai -> BAD_OP, thiếu after, thiếu source.
+
+    # Bước 4: mã đơn phải là chuỗi và không rỗng sau khi bỏ khoảng trắng hai đầu.
+    order_id = after.get("order_id")
+    if not isinstance(order_id, str) or not order_id.strip():
+        return "EMPTY_ORDER_ID"
+
+    # Bước 5: source_seq phải là số nguyên trong [0, 2^63) (miền BIGINT không âm).
+    # Trong Python True/False cũng là int (1/0) nên phải loại bool riêng.
+    seq = source.get("source_seq")
+    if isinstance(seq, bool) or not isinstance(seq, int) or not 0 <= seq < 2**63:
+        return "BAD_SOURCE_SEQ"
+
+    # Bước 6: hai mốc thời gian phải là UTC ISO 8601 có chữ Z.
     # parse_utc(value) báo ValueError khi mốc không phải ISO 8601 UTC có Z.
-    raise NotImplementedError("TODO CP2: validate_envelope")
+    try:
+        parse_utc(after.get("event_at"))
+        parse_utc(raw.get("ingest_ts"))
+    except ValueError:
+        return "BAD_TIMESTAMP"
+
+    # Bước 7: mã lần nhận phải là chuỗi và không rỗng sau trim.
+    ingest_id = raw.get("ingest_id")
+    if not isinstance(ingest_id, str) or not ingest_id.strip():
+        return "BAD_INGEST_ID"
+
+    # Qua cả 7 điều kiện: phong bì hợp lệ.
+    return None
 
 
 def deduplicate(events: list[Event]) -> DedupResult:
@@ -38,7 +64,30 @@ def deduplicate(events: list[Event]) -> DedupResult:
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch4 s32–s44.
     """
-    raise NotImplementedError("TODO CP2: deduplicate")
+    kept: list[Event] = []
+    replayed: list[str] = []
+    quarantined: list[str] = []
+
+    # Gom các lần nhận theo khóa nguồn (order_id, source_seq), duyệt khóa theo thứ tự.
+    groups = group_by_key(events)
+    for key in sorted(groups):
+        # Sắp nhóm theo (ingest_ts, ingest_id): lần nhận sớm nhất đứng đầu;
+        # trùng giờ nhận thì ingest_id nhỏ hơn đứng trước (tie-break).
+        group = sorted(groups[key], key=lambda e: (e.ingest_ts, e.ingest_id))
+
+        # payload chỉ gồm trường nghiệp vụ (không có ingest_id/ingest_ts).
+        payloads = {event.payload for event in group}
+        if len(payloads) > 1:
+            # XUNG ĐỘT: cùng số thư nhưng nội dung khác -> không biết bản nào thật,
+            # nên cách ly TOÀN BỘ nhóm, không chọn bừa bản nào.
+            quarantined.extend(event.ingest_id for event in group)
+        else:
+            # REPLAY: nội dung giống hệt -> giữ lần nhận đầu, các lần sau là bản giao lặp.
+            kept.append(group[0])
+            replayed.extend(event.ingest_id for event in group[1:])
+
+    return DedupResult(kept=kept, replayed_ids=sorted(replayed),
+                       quarantined_ids=sorted(quarantined))
 
 
 def reconcile(con: DuckDBPyConnection, candidate_id: str, cutoff: datetime) -> GateResult:
@@ -52,4 +101,21 @@ def reconcile(con: DuckDBPyConnection, candidate_id: str, cutoff: datetime) -> G
 
     Khi bị kẹt, xem docs/PSEUDOCODE.md và Ch4 s32–s44.
     """
-    raise NotImplementedError("TODO CP2: reconcile")
+    # Helper có sẵn so ứng viên với Silver theo nhóm (cutoff, ngày, vùng, tiền tệ).
+    upstream_hold, silver_count, group_diffs = compare_groups(con, candidate_id, cutoff)
+    # Danh sách đơn lệch tiền (ví dụ O-1042: Silver 240.000, ứng viên 480.000) để làm bằng chứng.
+    order_diffs = [] if upstream_hold else compare_orders(con, candidate_id, cutoff)
+
+    # Xét lý do theo đúng thứ tự trong CONTRACTS; gặp điều kiện chặn đầu tiên thì HOLD.
+    # 1) Cổng trước (Bronze/Silver/chất lượng) đã yêu cầu dừng.
+    if upstream_hold:
+        return GateResult("HOLD", "UPSTREAM_HOLD", [], [])
+    # 2) Silver rỗng: không có gì để đối soát -> không chắc thì giữ.
+    if silver_count == 0:
+        return GateResult("HOLD", "EMPTY_SILVER", group_diffs, order_diffs)
+    # 3) Có nhóm thiếu, dư, lệch số hàng/tổng tiền, hoặc cutoff lệch.
+    #    So từng nhóm để không bị "chênh lệch triệt tiêu" ở tổng lô.
+    if group_diffs:
+        return GateResult("HOLD", "GROUP_MISMATCH", group_diffs, order_diffs)
+    # 4) Khớp hết -> được công bố (harness sẽ xoay con trỏ Gold trong transaction).
+    return GateResult("PUBLISH", "RECONCILED", group_diffs, order_diffs)
